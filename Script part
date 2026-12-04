@@ -1,0 +1,922 @@
+local ws, rs, uis, plrs = game:GetService("Workspace"), game:GetService("RunService"), game:GetService("UserInputService"), game:GetService("Players")
+local cg = game:GetService("CoreGui")
+local cam, lplr = ws.CurrentCamera, plrs.LocalPlayer
+
+local conns, unloaded = {}, false
+local function onConn(c) conns[#conns + 1] = c; return c end
+onConn(ws:GetPropertyChangedSignal("CurrentCamera"):Connect(function() if ws.CurrentCamera then cam = ws.CurrentCamera end end))
+
+local toggles = {
+	AimAssist = false, HoldAimAssist = false, ShowFOVCircle = true, IgnoreFriendly = true,
+	PauseOnReload = true, RequireMagAmmo = true, PauseOnUtility = true,
+	ESP = false, TextESP = false, PromptESP = false, DispencerESP = false,
+	Hitboxes = false, ShowHitboxes = true,
+}
+
+local cfg = {
+	aimStrength = 3.5, headHeightOffset = 2.7, headDropOffset = 0.15, maxAimHp = 5e5,
+	fov = 120, maxFov = 1000, maxDist = 500, textEspDist = 300, promptEspDist = 300, dispencerEspDist = 300,
+	billboardScale = 0.75, maxEsp = 10, maxRayCandidates = 4, scanRate = 0.25,
+	espFill = Color3.fromRGB(255, 0, 0), espOutline = Color3.fromRGB(255, 255, 255), fillTrans = 0.5, outTrans = 0,
+}
+
+local hbCfg = { part = "Head", size = Vector3.new(2, 2, 2), color = BrickColor.new("Bright red"), trans = 0.7, refreshRate = 0.15 }
+
+local hums, prompts, dispencers, validTargets = {}, {}, {}, {}
+local function wk() return setmetatable({}, { __mode = "k" }) end
+local bbs, friendlyCache, plrCache, obsCache, exclPromptCache, btnCache, hookedHums, toolMetaCache = wk(), wk(), wk(), wk(), wk(), wk(), wk(), wk()
+local cachedAmmoLbl
+
+local cacheVer, evalVer, evalPos, pendingScan, lastScanClock = 1, -1, Vector3.zero, false, 0
+local lastAppliedBBScale = nil
+local function dirtyCache() cacheVer += 1; pendingScan = true; lastScanClock = os.clock() end
+
+local function clearModelVisuals(model, hum)
+	if not model then return end
+	local hl = model:FindFirstChild("NPCHighlight")
+	if hl then hl:Destroy() end
+	local bb = model:FindFirstChild("NPCHealthESP")
+	if bb then bbs[bb] = nil; bb:Destroy() end
+	local p = model:FindFirstChild(hbCfg.part)
+	if p and p:IsA("BasePart") then
+		if p:GetAttribute("OrigSize") then p.Size = p:GetAttribute("OrigSize"); p:SetAttribute("OrigSize", nil) end
+		if p:GetAttribute("OrigTrans") ~= nil then p.Transparency = p:GetAttribute("OrigTrans"); p:SetAttribute("OrigTrans", nil) end
+		if p:GetAttribute("OrigColor") then p.BrickColor = BrickColor.new(p:GetAttribute("OrigColor")); p:SetAttribute("OrigColor", nil) end
+		if p:GetAttribute("OrigMassless") ~= nil then p.Massless = p:GetAttribute("OrigMassless"); p:SetAttribute("OrigMassless", nil) end
+	end
+	if hum then hookedHums[hum] = nil end
+end
+
+local function hookHumCleanup(hum)
+	if hookedHums[hum] then return end
+	hookedHums[hum] = true
+	onConn(hum.Died:Connect(function()
+		clearModelVisuals(hum.Parent, hum)
+		dirtyCache()
+	end))
+	onConn(hum.AncestryChanged:Connect(function(_, parent)
+		if not parent or not hum:IsDescendantOf(ws) then
+			hums[hum] = nil
+			clearModelVisuals(hum.Parent, hum)
+			dirtyCache()
+		end
+	end))
+end
+
+local function isDispName(n)
+	if not n then return false end
+	local l = n:lower()
+	return l:find("dispencer", 1, true) ~= nil or l:find("dispenser", 1, true) ~= nil
+end
+
+local function hasDispAnc(inst)
+	local a = inst and inst.Parent
+	while a and a ~= ws do
+		if isDispName(a.Name) then return true end
+		a = a.Parent
+	end
+	return false
+end
+
+local function trackInst(inst)
+	if unloaded or not inst then return end
+	pcall(function()
+		local hit = false
+		if inst:IsA("Humanoid") then hums[inst] = true; hookHumCleanup(inst); hit = true
+		elseif inst:IsA("ProximityPrompt") then prompts[inst] = true; hit = true
+		elseif (inst:IsA("BasePart") or inst:IsA("Model")) and isDispName(inst.Name) and not hasDispAnc(inst) then dispencers[inst] = true; hit = true end
+		if hit then dirtyCache() end
+	end)
+end
+
+local function untrackInst(inst)
+	local rem = false
+	if inst:IsA("Humanoid") then
+		if hums[inst] then hums[inst] = nil; rem = true end
+		clearModelVisuals(inst.Parent, inst)
+	end
+	if inst:IsA("ProximityPrompt") and prompts[inst] then prompts[inst] = nil; rem = true end
+	if (inst:IsA("BasePart") or inst:IsA("Model")) and dispencers[inst] then dispencers[inst] = nil; rem = true end
+	if rem then dirtyCache() end
+end
+
+onConn(ws.DescendantAdded:Connect(trackInst))
+onConn(ws.DescendantRemoving:Connect(untrackInst))
+
+task.spawn(function()
+	local ok, all = pcall(function() return ws:GetDescendants() end)
+	if ok and type(all) == "table" then
+		for i = 1, #all do
+			if unloaded then return end
+			trackInst(all[i])
+			if i % 750 == 0 then task.wait() end
+		end
+	end
+end)
+
+-- GUI
+local function guiParent()
+	local ok, r = pcall(function() return gethui and gethui() or cg end)
+	if ok and r then return r end
+	return lplr and lplr:FindFirstChildOfClass("PlayerGui") or cg
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "OmniMenu"; gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; gui.DisplayOrder = 999
+pcall(function() gui.Parent = guiParent() end)
+if not gui.Parent and lplr then pcall(function() gui.Parent = lplr:FindFirstChildOfClass("PlayerGui") or lplr:WaitForChild("PlayerGui", 5) end) end
+
+local main = Instance.new("Frame")
+main.Name = "main"; main.Parent = gui; main.BackgroundColor3 = Color3.fromRGB(25, 25, 25); main.BorderSizePixel = 0
+main.Position = UDim2.new(0.05, 0, 0.2, 0); main.Size = UDim2.new(0.2, 0, 0.6, 0)
+main.Active = true; main.Draggable = true; main.ClipsDescendants = true
+
+local sc = Instance.new("UISizeConstraint"); sc.Parent = main; sc.MinSize = Vector2.new(160, 250); sc.MaxSize = Vector2.new(260, 600)
+
+local title = Instance.new("TextLabel")
+title.Parent = main; title.BackgroundColor3 = Color3.fromRGB(35, 35, 35); title.Size = UDim2.new(1, 0, 0, 34)
+title.Font = Enum.Font.GothamBold; title.Text = "TOUHOU\n(MINIMALIZED)"; title.TextColor3 = Color3.fromRGB(255, 255, 255); title.TextSize = 11; title.BorderSizePixel = 0; title.ZIndex = 2
+
+local minBtn = Instance.new("TextButton")
+minBtn.Parent = main; minBtn.BackgroundColor3 = Color3.fromRGB(150, 40, 40); minBtn.Position = UDim2.new(1, -30, 0, 2); minBtn.Size = UDim2.new(0, 28, 0, 30)
+minBtn.Font = Enum.Font.GothamBold; minBtn.Text = "-"; minBtn.TextColor3 = Color3.fromRGB(255, 255, 255); minBtn.TextSize = 16; minBtn.BorderSizePixel = 0; minBtn.ZIndex = 10
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Name = "Scroll"; scroll.Parent = main; scroll.BackgroundTransparency = 1; scroll.BorderSizePixel = 0
+scroll.Position = UDim2.new(0, 0, 0, 39); scroll.Size = UDim2.new(1, 0, 1, -39)
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0); scroll.ScrollBarThickness = 3; scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; scroll.ZIndex = 2
+
+local layout = Instance.new("UIListLayout"); layout.Parent = scroll; layout.Padding = UDim.new(0, 5); layout.HorizontalAlignment = Enum.HorizontalAlignment.Center; layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local isMin, origSize = false, main.Size
+onConn(minBtn.MouseButton1Click:Connect(function()
+	isMin = not isMin
+	if isMin then
+		origSize = main.Size; scroll.Visible = false; title.Visible = false
+		main.BackgroundTransparency = 1; main.ClipsDescendants = false; main.Size = UDim2.new(0, 30, 0, 30); main.Active = false
+		minBtn.Position = UDim2.new(1, -30, 0, 0); minBtn.Size = UDim2.new(0, 30, 0, 30)
+		minBtn.Text = "+"; minBtn.BackgroundColor3 = Color3.fromRGB(40, 150, 40)
+	else
+		main.Size = origSize; scroll.Visible = true; title.Visible = true
+		main.BackgroundTransparency = 0; main.ClipsDescendants = true; main.Active = true
+		minBtn.Position = UDim2.new(1, -30, 0, 2); minBtn.Size = UDim2.new(0, 28, 0, 30)
+		minBtn.Text = "-"; minBtn.BackgroundColor3 = Color3.fromRGB(150, 40, 40)
+	end
+end))
+onConn(uis.InputBegan:Connect(function(inp, gpe) if not unloaded and not gpe and inp.KeyCode == Enum.KeyCode.RightControl then main.Visible = not main.Visible end end))
+
+-- Cached Weapon / Reload / Utility Guard for Aim Assist
+local MAG_KEYS = { "mag", "magazine", "ammo", "currentammo", "ammunition", "clip", "currentclip", "rounds", "bullets", "inmag", "loaded" }
+local RELOAD_KEYS = { "reloading", "isreloading", "reload", "canreload", "reloadactive" }
+local UTIL_TERMS = { "medkit", "bandage", "heal", "healing", "health", "stim", "syringe", "grenade", "frag", "smoke", "flash", "molotov", "c4", "mine", "trap", "key", "keycard", "card", "crowbar", "lockpick", "wrench", "hammer", "flashlight", "nvg", "radio", "tablet", "scanner", "battery", "fuel", "ammo", "crate", "supply", "potion", "food", "drink", "consumable", "utility" }
+
+local function matchesMag(name)
+	if type(name) ~= "string" then return false end
+	local l = name:lower():gsub("[%s_%-]", "")
+	for _, k in ipairs(MAG_KEYS) do
+		if (l == k or l:find(k, 1, true)) and not (l:find("max", 1, true) or l:find("reserve", 1, true) or l:find("pool", 1, true) or l:find("total", 1, true) or l:find("spare", 1, true)) then
+			return true
+		end
+	end
+	return false
+end
+
+local function toNum(v)
+	if type(v) == "number" then return v elseif type(v) == "string" then return tonumber(v:match("%-?%d+")) end
+end
+
+local function equippedTool()
+	local c = lplr and lplr.Character
+	return c and c:FindFirstChildOfClass("Tool")
+end
+
+local function inspectTool(tool)
+	local cached = toolMetaCache[tool]
+	if cached then return cached end
+	local meta = { hasMag = false, isUtil = false, magInst = nil, magAttr = nil, hasAcs = false }
+
+	local function checkAttr(inst)
+		for k, v in pairs(inst:GetAttributes()) do
+			if toNum(v) ~= nil and matchesMag(k) then
+				meta.hasMag = true; meta.magInst = inst; meta.magAttr = k; return true
+			end
+		end
+		return false
+	end
+
+	if checkAttr(tool) then
+		toolMetaCache[tool] = meta; return meta
+	end
+
+	local acs = tool:FindFirstChild("ACS_Settings")
+	if acs and acs:IsA("ModuleScript") then
+		meta.hasAcs = true
+		local ok, m = pcall(require, acs)
+		if ok and type(m) == "table" and toNum(m.Ammo or m.MagSize or m.MagazineSize or m.ClipSize) ~= nil then
+			meta.hasMag = true; toolMetaCache[tool] = meta; return meta
+		end
+	end
+
+	for _, d in ipairs(tool:GetDescendants()) do
+		if not meta.hasMag and checkAttr(d) then meta.hasMag = true end
+		if not meta.magInst and d:IsA("ValueBase") and toNum(d.Value) ~= nil and matchesMag(d.Name) then
+			meta.hasMag, meta.magInst = true, d
+		end
+		local dl = d.Name:lower()
+		if (dl:find("utility", 1, true) or dl:find("consumable", 1, true) or dl:find("heal", 1, true)) and ((d:IsA("BoolValue") and d.Value) or (d:IsA("StringValue") and d.Value ~= "")) then
+			meta.isUtil = true
+		end
+	end
+
+	if not meta.hasMag and not meta.hasAcs then
+		local n = (tool.Name or ""):lower()
+		for _, term in ipairs(UTIL_TERMS) do
+			if n:find(term, 1, true) then meta.isUtil = true; break end
+		end
+	end
+
+	toolMetaCache[tool] = meta
+	return meta
+end
+
+local function currentMagValue(tool, meta)
+	if meta.magInst then
+		if meta.magAttr then return toNum(meta.magInst:GetAttribute(meta.magAttr))
+		elseif meta.magInst:IsA("ValueBase") then return toNum(meta.magInst.Value) end
+	end
+	if meta.hasAcs then
+		local acs = tool:FindFirstChild("ACS_Settings")
+		if acs and acs:IsA("ModuleScript") then
+			local ok, m = pcall(require, acs)
+			if ok and type(m) == "table" then return toNum(m.Ammo or m.MagSize or m.MagazineSize or m.ClipSize) end
+		end
+	end
+	if cachedAmmoLbl and cachedAmmoLbl.Parent and cachedAmmoLbl.Visible then
+		local a = cachedAmmoLbl.Text:match("(%d+)%s*/%s*%d+")
+		if a then return tonumber(a) end
+	end
+	local pg = lplr and lplr:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		for _, lbl in ipairs(pg:GetDescendants()) do
+			if (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) and lbl.Visible then
+				local fn = lbl:GetFullName():lower()
+				if fn:find("ammo", 1, true) or fn:find("mag", 1, true) or fn:find("gun", 1, true) or fn:find("weapon", 1, true) then
+					local a = lbl.Text:match("(%d+)%s*/%s*%d+")
+					if a then cachedAmmoLbl = lbl; return tonumber(a) end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function isReloading(tool)
+	local c = lplr and lplr.Character
+	if not c then return false end
+	for k, v in pairs(c:GetAttributes()) do
+		local l = k:lower():gsub("[%s_%-]", "")
+		for _, rk in ipairs(RELOAD_KEYS) do
+			if (l == rk or l:find("reload", 1, true)) and ((type(v) == "boolean" and v) or (type(v) == "number" and v > 0)) then return true end
+		end
+	end
+	if tool then
+		for k, v in pairs(tool:GetAttributes()) do
+			local l = k:lower():gsub("[%s_%-]", "")
+			for _, rk in ipairs(RELOAD_KEYS) do
+				if (l == rk or l:find("reload", 1, true)) and ((type(v) == "boolean" and v) or (type(v) == "number" and v > 0)) then return true end
+			end
+		end
+	end
+	local hum = c:FindFirstChildOfClass("Humanoid")
+	local anim = hum and hum:FindFirstChildOfClass("Animator")
+	if anim then
+		for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+			if tr.IsPlaying and ((tr.Name or ""):lower():find("reload", 1, true) or (tr.Animation and tr.Animation.Name or ""):lower():find("reload", 1, true)) then return true end
+		end
+	end
+	return false
+end
+
+-- ESP & Hitbox Helpers
+local function applyBBSize(bb, bw, bh, bts)
+	local s = cfg.billboardScale or 0.75
+	bb.Size = UDim2.fromOffset(math.max(12, math.floor(bw * s)), math.max(6, math.floor(bh * s)))
+	for _, ch in ipairs(bb:GetChildren()) do
+		if ch:IsA("TextLabel") then ch.TextSize = math.max(4, math.floor(bts * s)) end
+	end
+end
+
+local function refreshBBSizes()
+	lastAppliedBBScale = cfg.billboardScale
+	for bb in pairs(bbs) do
+		if bb and bb.Parent then
+			if bb.Name == "NPCHealthESP" then applyBBSize(bb, 170, 38, 16)
+			elseif bb.Name == "PromptItemESP" or bb.Name == "DispencerESP" then applyBBSize(bb, 170, 28, 14) end
+		else bbs[bb] = nil end
+	end
+end
+
+local function ensureBBSize(bb, bw, bh, bts)
+	if lastAppliedBBScale ~= cfg.billboardScale then
+		refreshBBSizes()
+	else
+		applyBBSize(bb, bw, bh, bts)
+	end
+end
+
+local function clearByName(name, onModel)
+	if onModel then
+		for hum in pairs(hums) do
+			local hl = hum and hum.Parent and hum.Parent:FindFirstChild(name)
+			if hl then hl:Destroy() end
+		end
+	else
+		for bb in pairs(bbs) do
+			if bb and bb.Name == name then
+				if bb.Parent then bb:Destroy() end
+				bbs[bb] = nil
+			end
+		end
+	end
+end
+
+local function applyEsp(model)
+	if unloaded or not toggles.ESP then return end
+	local hl = model:FindFirstChild("NPCHighlight") or Instance.new("Highlight")
+	hl.Name = "NPCHighlight"; hl.Parent = model
+	hl.FillColor, hl.OutlineColor = cfg.espFill, cfg.espOutline
+	hl.FillTransparency, hl.OutlineTransparency = cfg.fillTrans, cfg.outTrans
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+end
+
+local function restorePart(p)
+	if not p or not p:IsA("BasePart") then return end
+	if p:GetAttribute("OrigSize") then p.Size = p:GetAttribute("OrigSize"); p:SetAttribute("OrigSize", nil) end
+	if p:GetAttribute("OrigTrans") ~= nil then p.Transparency = p:GetAttribute("OrigTrans"); p:SetAttribute("OrigTrans", nil) end
+	if p:GetAttribute("OrigColor") then p.BrickColor = BrickColor.new(p:GetAttribute("OrigColor")); p:SetAttribute("OrigColor", nil) end
+	if p:GetAttribute("OrigMassless") ~= nil then p.Massless = p:GetAttribute("OrigMassless"); p:SetAttribute("OrigMassless", nil) end
+end
+
+local unloadScript
+
+-- Menu Controls
+local function addSection(name)
+	local l = Instance.new("TextLabel")
+	l.Parent = scroll; l.BackgroundColor3 = Color3.fromRGB(15, 15, 15); l.Size = UDim2.new(0.9, 0, 0, 24)
+	l.Font = Enum.Font.GothamBold; l.Text = "— " .. name .. " —"; l.TextColor3 = Color3.fromRGB(180, 180, 180); l.TextSize = 10; l.BorderSizePixel = 0; l.ZIndex = 2
+end
+
+local function addToggle(name, key)
+	local b = Instance.new("TextButton")
+	b.Parent = scroll; b.Size = UDim2.new(0.9, 0, 0, 35); b.Font = Enum.Font.Gotham; b.TextColor3 = Color3.fromRGB(255, 255, 255); b.TextSize = 11; b.TextWrapped = true; b.BorderSizePixel = 0; b.ZIndex = 2
+	local function paint()
+		local on = toggles[key]
+		b.Text = name .. (on and ": ON" or ": OFF")
+		b.BackgroundColor3 = on and Color3.fromRGB(40, 150, 40) or Color3.fromRGB(150, 40, 40)
+	end
+	paint()
+	onConn(b.MouseButton1Click:Connect(function()
+		toggles[key] = not toggles[key]; paint()
+		if key == "ESP" and not toggles.ESP then clearByName("NPCHighlight", true)
+		elseif key == "TextESP" and not toggles.TextESP then clearByName("NPCHealthESP", false)
+		elseif key == "PromptESP" and not toggles.PromptESP then clearByName("PromptItemESP", false)
+		elseif key == "DispencerESP" and not toggles.DispencerESP then clearByName("DispencerESP", false) end
+		dirtyCache()
+	end))
+end
+
+local function addSlider(name, minV, maxV, def, cb, step)
+	local c = Instance.new("Frame"); c.Parent = scroll; c.BackgroundColor3 = Color3.fromRGB(35, 35, 35); c.Size = UDim2.new(0.9, 0, 0, 45); c.BorderSizePixel = 0; c.ZIndex = 2
+	local l = Instance.new("TextLabel"); l.Parent = c; l.BackgroundTransparency = 1; l.Size = UDim2.new(1, 0, 0.5, 0); l.Font = Enum.Font.Gotham; l.Text = name .. ": " .. tostring(def); l.TextColor3 = Color3.fromRGB(255, 255, 255); l.TextSize = 10; l.ZIndex = 3
+	local back = Instance.new("Frame"); back.Parent = c; back.BackgroundColor3 = Color3.fromRGB(20, 20, 20); back.Position = UDim2.new(0.1, 0, 0.6, 0); back.Size = UDim2.new(0.8, 0, 0, 8); back.BorderSizePixel = 0; back.ZIndex = 3
+	local fill = Instance.new("Frame"); fill.Parent = back; fill.BackgroundColor3 = Color3.fromRGB(40, 150, 40); fill.Size = UDim2.new(math.clamp((def - minV) / (maxV - minV), 0, 1), 0, 1, 0); fill.BorderSizePixel = 0; fill.ZIndex = 4
+	local function fmt(v)
+		if step and step >= 1 then return math.clamp(math.floor((v / step) + (v >= 0 and 0.5 or -0.5)) * step, minV, maxV) end
+		return math.floor(v * 100) / 100
+	end
+	local drag = false
+	local function upd(inp)
+		local val = fmt(minV + (maxV - minV) * math.clamp((inp.Position.X - back.AbsolutePosition.X) / back.AbsoluteSize.X, 0, 1))
+		fill.Size = UDim2.new(math.clamp((val - minV) / (maxV - minV), 0, 1), 0, 1, 0)
+		l.Text = name .. ": " .. tostring(val)
+		cb(val)
+	end
+	onConn(back.InputBegan:Connect(function(inp) if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then drag = true; upd(inp) end end))
+	onConn(uis.InputEnded:Connect(function(inp) if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then drag = false end end))
+	onConn(uis.InputChanged:Connect(function(inp) if drag and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then upd(inp) end end))
+end
+
+addSection("General")
+addToggle("Aim Assist", "AimAssist")
+addToggle("Hold RMB Aim", "HoldAimAssist")
+addToggle("FOV Circle", "ShowFOVCircle")
+addToggle("Ignore Friendly", "IgnoreFriendly")
+addToggle("Check Mag Ammo", "RequireMagAmmo")
+addToggle("Pause On Reload", "PauseOnReload")
+addToggle("Pause On Utility", "PauseOnUtility")
+addToggle("NPC ESP", "ESP")
+addToggle("Big Hitboxes", "Hitboxes")
+addToggle("Show Hitboxes", "ShowHitboxes")
+
+addSection("Text ESP")
+addToggle("Text ESP", "TextESP")
+addToggle("Prompt ESP", "PromptESP")
+addToggle("Dispencer ESP", "DispencerESP")
+
+addSection("Settings")
+addSlider("Aim Strength", 0.1, 10.0, cfg.aimStrength, function(v) cfg.aimStrength = v end)
+addSlider("Aim Offset", 0, 1, cfg.headDropOffset, function(v) cfg.headDropOffset = v end)
+addSlider("FOV", 10, cfg.maxFov, cfg.fov, function(v) cfg.fov = v end)
+addSlider("Hitbox Size", 1, 20, hbCfg.size.X, function(v) hbCfg.size = Vector3.new(v, v, v) end)
+addSlider("Billboard Size", 0.1, 1.5, cfg.billboardScale, function(v) cfg.billboardScale = v; refreshBBSizes() end)
+addSlider("Max ESP", 1, 30, cfg.maxEsp, function(v) cfg.maxEsp = v; dirtyCache() end, 1)
+addSlider("Max Ray Cands", 1, 12, cfg.maxRayCandidates, function(v) cfg.maxRayCandidates = v end, 1)
+
+local unloadBtn = Instance.new("TextButton")
+unloadBtn.Parent = scroll; unloadBtn.BackgroundColor3 = Color3.fromRGB(150, 40, 40); unloadBtn.Size = UDim2.new(0.9, 0, 0, 32)
+unloadBtn.Font = Enum.Font.GothamBold; unloadBtn.Text = "Unload GUI"; unloadBtn.TextColor3 = Color3.fromRGB(255, 255, 255); unloadBtn.TextSize = 11; unloadBtn.BorderSizePixel = 0; unloadBtn.ZIndex = 2
+onConn(unloadBtn.MouseButton1Click:Connect(function() if unloadScript then unloadScript() end end))
+
+-- FOV Circle (guarded once)
+local fovCircle, hasDrawing = nil, false
+pcall(function()
+	if Drawing and Drawing.new then
+		fovCircle = Drawing.new("Circle")
+		fovCircle.Visible, fovCircle.Thickness, fovCircle.NumSides, fovCircle.Filled, fovCircle.Transparency, fovCircle.Color = false, 1.5, 64, false, 0.65, Color3.fromRGB(255, 255, 255)
+		hasDrawing = true
+	end
+end)
+
+local lastFovVis, lastFovRad, lastFovCol = false, -1, nil
+local function syncFov(vis, rad, col)
+	if not hasDrawing or not fovCircle then return end
+	if vis ~= lastFovVis then lastFovVis = vis; fovCircle.Visible = vis end
+	if vis and rad ~= lastFovRad then lastFovRad = rad; fovCircle.Radius = rad end
+	if col ~= lastFovCol then lastFovCol = col; fovCircle.Color = col end
+end
+
+-- Player & Friendly Filtering
+local function hookPlr(p)
+	onConn(p.CharacterAdded:Connect(function(c) if not unloaded then plrCache[c] = nil; dirtyCache() end end))
+end
+for _, p in ipairs(plrs:GetPlayers()) do hookPlr(p) end
+onConn(plrs.PlayerAdded:Connect(function(p) if not unloaded then plrCache[p] = nil; hookPlr(p); dirtyCache() end end))
+onConn(plrs.PlayerRemoving:Connect(function(p) plrCache[p] = nil; if p.Character then plrCache[p.Character] = nil end; dirtyCache() end))
+
+local function isPlrOrVM(m)
+	if not m then return true end
+	if plrCache[m] ~= nil then return plrCache[m] end
+	local res = (cam and (m == cam or m:IsDescendantOf(cam))) or (plrs:GetPlayerFromCharacter(m) ~= nil) or (m:GetAttribute("UserId") ~= nil) or (m:GetAttribute("PlayerId") ~= nil)
+	if not res then
+		local ln = m.Name:lower()
+		res = ln:find("viewmodel", 1, true) or ln:find("firstperson", 1, true) or ln:find("arms", 1, true)
+	end
+	if not res then
+		local a = m.Parent
+		while a and a ~= ws do
+			local al = a.Name:lower()
+			if a:IsA("Tool") or a:IsA("Camera") or al:find("viewmodel", 1, true) or al:find("firstperson", 1, true) or al:find("arms", 1, true) then res = true; break end
+			a = a.Parent
+		end
+	end
+	if not res then
+		for _, p in ipairs(plrs:GetPlayers()) do
+			if (p.Character and (m == p.Character or m:IsDescendantOf(p.Character))) or m.Name == p.Name or m.Name == p.DisplayName then res = true; break end
+		end
+	end
+	plrCache[m] = not not res
+	return not not res
+end
+
+local FRIEND_TERMS = { "friendly", "ally", "allied", "civilian", "civ", "neutral", "teammate", "companion", "follower", "survivor", "hostage", "merchant", "vendor", "shopkeeper", "medic", "friendlynpc" }
+local FRIEND_ATTRS = { "Friendly", "IsFriendly", "Ally", "IsAlly", "Passive", "Invulnerable", "NoTarget", "Neutral", "Companion" }
+local TEAM_ATTRS = { "Team", "TeamColor", "Faction", "Side", "Alignment", "Allegiance" }
+local TARGET_VALS = { target = true, currenttarget = true, enemy = true, attacktarget = true, goal = true }
+
+local function hasFriendTerm(s)
+	if type(s) ~= "string" or s == "" then return false end
+	local l = s:lower()
+	for _, t in ipairs(FRIEND_TERMS) do if l:find(t, 1, true) then return true end end
+	return false
+end
+
+local function resolveModel(v)
+	if not v then return nil end
+	if v:IsA("Model") then return v end
+	if v:IsA("Humanoid") and v.Parent and v.Parent:IsA("Model") then return v.Parent end
+	if v:IsA("BasePart") then
+		local a = v.Parent
+		while a and a ~= ws do
+			if a:IsA("Model") and a:FindFirstChildOfClass("Humanoid") then return a end
+			a = a.Parent
+		end
+	end
+end
+
+local function isFriendly(model, hum)
+	if not model then return false end
+	if model:FindFirstChildOfClass("ForceField") then return true end
+	local myTeam = lplr and lplr.Team and lplr.Team.Name:lower() or nil
+	local myCol = lplr and lplr.TeamColor or nil
+	local myChar = lplr and lplr.Character
+	local myTeamA, myFacA = myChar and myChar:GetAttribute("Team"), myChar and myChar:GetAttribute("Faction")
+	for _, obj in ipairs({ model, hum }) do
+		if obj then
+			for _, a in ipairs(FRIEND_ATTRS) do if obj:GetAttribute(a) == true then return true end end
+			if obj:GetAttribute("TargetPlayers") == false or obj:GetAttribute("AttackPlayers") == false then return true end
+			for _, ta in ipairs(TEAM_ATTRS) do
+				local val = obj:GetAttribute(ta)
+				if val ~= nil then
+					if typeof(val) == "BrickColor" and myCol and val == myCol then return true
+					elseif type(val) == "string" then
+						local vl = val:lower()
+						if hasFriendTerm(vl) or (myTeam and vl == myTeam) or (type(myTeamA) == "string" and vl == myTeamA:lower()) or (type(myFacA) == "string" and vl == myFacA:lower()) then return true end
+					end
+				end
+			end
+		end
+	end
+	for _, ch in ipairs(model:GetDescendants()) do
+		local cl = ch.Name:lower()
+		if ch:IsA("BoolValue") then
+			if ch.Value == true then
+				for _, f in ipairs(FRIEND_ATTRS) do if cl == f:lower() then return true end end
+			elseif ch.Value == false and (cl == "targetplayers" or cl == "attackplayers") then return true end
+		elseif ch:IsA("StringValue") and (hasFriendTerm(ch.Value) or (myTeam and ch.Value:lower() == myTeam)) then return true
+		elseif ch:IsA("BrickColorValue") and myCol and ch.Value == myCol then return true
+		elseif ch:IsA("ObjectValue") then
+			if lplr and lplr.Team and ch.Value == lplr.Team then return true end
+			if TARGET_VALS[cl] then
+				local tm = resolveModel(ch.Value)
+				if tm and not plrs:GetPlayerFromCharacter(tm) then return true end
+			end
+		end
+	end
+	if hasFriendTerm(model.Name) or (hum and hasFriendTerm(hum.DisplayName)) then return true end
+	local a = model.Parent
+	while a and a ~= ws do if hasFriendTerm(a.Name) then return true end; a = a.Parent end
+	return false
+end
+
+local function aimPoint(model, hum)
+	local drop = cfg.headDropOffset or 0.15
+	local head = model:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then return head.Position - Vector3.new(0, drop, 0), head end
+	local anc = hum.RootPart or model.PrimaryPart
+	if not anc then for _, ch in ipairs(model:GetDescendants()) do if ch:IsA("BasePart") then anc = ch; break end end end
+	if anc then return anc.Position + Vector3.new(0, (cfg.headHeightOffset or 2.7) - drop, 0), anc end
+end
+
+local function anchorPos()
+	if lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") then return lplr.Character.HumanoidRootPart.Position end
+	return cam and cam.CFrame.Position or Vector3.zero
+end
+
+-- Text, Prompt & Dispencer ESP
+local function updTextESP(model, hum, anc, dist)
+	if not toggles.TextESP or not hum or hum.Health <= 0 or not anc or dist > cfg.textEspDist then
+		local old = model:FindFirstChild("NPCHealthESP")
+		if old then bbs[old] = nil; old:Destroy() end
+		return
+	end
+	local bb = model:FindFirstChild("NPCHealthESP")
+	if not bb then
+		bb = Instance.new("BillboardGui"); bb.Name = "NPCHealthESP"; bb.StudsOffset = Vector3.new(0, 3.6, 0); bb.AlwaysOnTop = true; bb.Parent = model; bbs[bb] = true
+		local lbl = Instance.new("TextLabel"); lbl.Name = "HealthLabel"; lbl.Parent = bb; lbl.BackgroundTransparency = 1; lbl.Size = UDim2.new(1, 0, 1, 0); lbl.Font = Enum.Font.GothamBold; lbl.TextColor3 = Color3.fromRGB(255, 80, 80); lbl.TextStrokeTransparency = 0.25
+	end
+	ensureBBSize(bb, 170, 38, 16); bb.Adornee = anc; bb.MaxDistance = cfg.textEspDist
+	local lbl = bb:FindFirstChild("HealthLabel")
+	if lbl then lbl.Text = string.format("%s\n%d/%d HP", model.Name, math.max(0, math.floor(hum.Health)), math.max(1, math.floor(hum.MaxHealth))) end
+end
+
+local EXCL_TERMS = { "door", "kick", "i guess", "drill" }
+local function isExclPrompt(pr)
+	if exclPromptCache[pr] ~= nil then return exclPromptCache[pr] end
+	local s = table.concat({ pr.Name or "", pr.ObjectText or "", pr.ActionText or "", pr.Parent and pr.Parent.Name or "", pr.Parent and pr.Parent.Parent and pr.Parent.Parent.Name or "" }, " "):lower()
+	local ex = false
+	for _, t in ipairs(EXCL_TERMS) do if s:find(t, 1, true) then ex = true; break end end
+	exclPromptCache[pr] = ex; return ex
+end
+
+local function promptAdornee(pr)
+	local p = pr.Parent
+	if not p then return nil end
+	if p:IsA("BasePart") then return p, p.Position
+	elseif p:IsA("Attachment") then return p, p.WorldPosition
+	elseif p:IsA("Model") then local part = p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true); if part then return part, part.Position end end
+end
+
+local function dispBtn(c)
+	if not c or not c.Parent then return nil end
+	local cached = btnCache[c]
+	if cached and cached.Parent then
+		if cached:IsA("BasePart") then return cached.Transparency < 0.99 and cached, cached.Position
+		elseif cached:IsA("Attachment") then return cached, cached.WorldPosition end
+	end
+	for _, d in ipairs(c:GetDescendants()) do
+		if d.Name == "Button" then
+			btnCache[c] = d
+			if d:IsA("BasePart") then return d.Transparency < 0.99 and d, d.Position
+			elseif d:IsA("Attachment") then return d, d.WorldPosition end
+		end
+	end
+end
+
+task.spawn(function()
+	while not unloaded do
+		if toggles.PromptESP then
+			local pPos, maxR = anchorPos(), cfg.promptEspDist
+			for pr in pairs(prompts) do
+				if unloaded then return end
+				if not pr.Parent or not pr:IsDescendantOf(ws) then prompts[pr] = nil; continue end
+				local ad, pos = nil, nil
+				if pr.Enabled and not isExclPrompt(pr) then ad, pos = promptAdornee(pr) end
+				if ad and pos and (pos - pPos).Magnitude <= maxR then
+					local bb = pr:FindFirstChild("PromptItemESP")
+					if not bb then
+						bb = Instance.new("BillboardGui"); bb.Name = "PromptItemESP"; bb.StudsOffset = Vector3.new(0, 2, 0); bb.AlwaysOnTop = true; bb.Parent = pr; bbs[bb] = true
+						local lbl = Instance.new("TextLabel"); lbl.Name = "PromptLabel"; lbl.Parent = bb; lbl.BackgroundTransparency = 1; lbl.Size = UDim2.new(1, 0, 1, 0); lbl.Font = Enum.Font.GothamBold; lbl.TextColor3 = Color3.fromRGB(0, 255, 255); lbl.TextStrokeTransparency = 0.25
+					end
+					ensureBBSize(bb, 170, 28, 14); bb.Adornee = ad; bb.MaxDistance = maxR
+					local lbl = bb:FindFirstChild("PromptLabel")
+					if lbl then lbl.Text = tostring((pr.ObjectText ~= "" and pr.ObjectText) or (pr.ActionText ~= "" and pr.ActionText) or (pr.Parent and pr.Parent.Name) or pr.Name) end
+				else
+					local old = pr:FindFirstChild("PromptItemESP"); if old then bbs[old] = nil; old:Destroy() end
+				end
+			end
+			task.wait(0.15)
+		else task.wait(0.35) end
+	end
+end)
+
+task.spawn(function()
+	while not unloaded do
+		if toggles.DispencerESP then
+			local pPos, maxR = anchorPos(), cfg.dispencerEspDist
+			for c in pairs(dispencers) do
+				if unloaded then return end
+				if not c.Parent or not c:IsDescendantOf(ws) then dispencers[c] = nil; continue end
+				local ad, pos = dispBtn(c)
+				if ad and pos and (pos - pPos).Magnitude <= maxR then
+					local bb = c:FindFirstChild("DispencerESP")
+					if not bb then
+						bb = Instance.new("BillboardGui"); bb.Name = "DispencerESP"; bb.StudsOffset = Vector3.new(0, 2.2, 0); bb.AlwaysOnTop = true; bb.Parent = c; bbs[bb] = true
+						local lbl = Instance.new("TextLabel"); lbl.Name = "DispencerLabel"; lbl.Parent = bb; lbl.BackgroundTransparency = 1; lbl.Size = UDim2.new(1, 0, 1, 0); lbl.Font = Enum.Font.GothamBold; lbl.TextColor3 = Color3.fromRGB(120, 255, 180); lbl.TextStrokeTransparency = 0.25
+					end
+					ensureBBSize(bb, 170, 28, 14); bb.Adornee = ad; bb.MaxDistance = maxR
+					local lbl = bb:FindFirstChild("DispencerLabel")
+					if lbl then lbl.Text = tostring(c.Name) end
+				else
+					local old = c:FindFirstChild("DispencerESP"); if old then bbs[old] = nil; old:Destroy() end
+				end
+			end
+			task.wait(0.12)
+		else task.wait(0.35) end
+	end
+end)
+
+-- Debounced Target Scan
+local function refreshTargets(force)
+	if unloaded then return end
+	local pPos = anchorPos()
+	if not force and evalVer == cacheVer and (pPos - evalPos).Magnitude < 8 then return end
+	evalVer, evalPos = cacheVer, pPos
+
+	local tTargets, inRange, seen, hostileTargetOf = {}, {}, {}, {}
+	if toggles.IgnoreFriendly then
+		for hum in pairs(hums) do
+			if not hum.Parent or not hum:IsDescendantOf(ws) then hums[hum] = nil; continue end
+			local m = hum.Parent
+			if not m or not m:IsA("Model") or isPlrOrVM(m) then continue end
+			for _, d in ipairs(m:GetDescendants()) do
+				if d:IsA("ObjectValue") and TARGET_VALS[d.Name:lower()] then
+					local tm = resolveModel(d.Value)
+					if tm and tm ~= m and not plrs:GetPlayerFromCharacter(tm) then hostileTargetOf[tm] = true end
+				end
+			end
+		end
+	end
+
+	for hum in pairs(hums) do
+		if not hum.Parent or not hum:IsDescendantOf(ws) then hums[hum] = nil; continue end
+		local m = hum.Parent
+		if not m or not m:IsA("Model") or seen[m] or isPlrOrVM(m) then continue end
+		seen[m] = true
+
+		local fr = false
+		if toggles.IgnoreFriendly then
+			if friendlyCache[m] == nil then friendlyCache[m] = isFriendly(m, hum) end
+			fr = friendlyCache[m] or (hostileTargetOf[m] == true)
+		end
+
+		local pos, anc = aimPoint(m, hum)
+		local dist = anc and (anc.Position - pPos).Magnitude or math.huge
+		updTextESP(m, hum, anc, dist)
+
+		if dist > cfg.maxDist or hum.Health <= 0 or not pos or m:FindFirstChild("REVIVE") then
+			local old = m:FindFirstChild("NPCHighlight"); if old then old:Destroy() end
+			continue
+		end
+		inRange[#inRange + 1] = { model = m, hum = hum, aimPos = pos, anchor = anc, dist = dist, friendly = fr }
+	end
+
+	table.sort(inRange, function(a, b) return a.dist < b.dist end)
+	for i, d in ipairs(inRange) do
+		if i <= cfg.maxEsp then applyEsp(d.model)
+		else local old = d.model:FindFirstChild("NPCHighlight"); if old then old:Destroy() end end
+		local hp = d.hum.Health
+		if not d.friendly and hp == hp and hp <= (tonumber(cfg.maxAimHp) or 5e5) then tTargets[#tTargets + 1] = d end
+	end
+	validTargets = tTargets
+end
+
+task.spawn(function()
+	refreshTargets(true)
+	while not unloaded do
+		local now = os.clock()
+		if pendingScan and (now - lastScanClock) >= 0.08 then pendingScan = false; refreshTargets(false)
+		else refreshTargets(false) end
+		task.wait(math.max(0.15, cfg.scanRate))
+	end
+end)
+
+-- Aim Assist
+local DOOR_KW = { "door", "doors", "hatch", "gate", "airlock", "woodendoor", "barred" }
+local function isObs(part)
+	if not part or not part:IsA("BasePart") then return false end
+	if obsCache[part] ~= nil then return obsCache[part] end
+	local g = part.Parent
+	while g and g ~= ws do
+		if g:IsA("GuiObject") or g:IsA("BasePlayerGui") or g:IsA("ScreenGui") then obsCache[part] = false; return false end
+		g = g.Parent
+	end
+	local cur, hit = part, false
+	while cur and cur ~= ws do
+		local n = cur.Name and cur.Name:lower() or ""
+		for _, kw in ipairs(DOOR_KW) do if n:find(kw, 1, true) then hit = true; break end end
+		if hit then break end
+		if cur:IsA("Model") then
+			local mn = cur.Name:lower()
+			if mn:find("room") or mn:find("start") or mn:find("bossfight") then hit = true; break end
+		end
+		cur = cur.Parent
+	end
+	obsCache[part] = hit; return hit
+end
+
+local cands, rayIgn, candPool = {}, {}, {}
+for i = 1, 32 do candPool[i] = { model = nil, pos = Vector3.zero, anc = nil, sd = 0 } end
+local rayParams = RaycastParams.new(); rayParams.FilterType = Enum.RaycastFilterType.Exclude; rayParams.IgnoreWater = true
+
+onConn(rs.RenderStepped:Connect(function(dt)
+	if unloaded then return end
+	if not toggles.AimAssist then
+		syncFov(false, cfg.fov, Color3.fromRGB(255, 255, 255))
+		return
+	end
+	if not cam or not cam.Parent then cam = ws.CurrentCamera; if not cam then return end end
+	local center = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+	syncFov(toggles.ShowFOVCircle, cfg.fov, lastFovCol or Color3.fromRGB(255, 255, 255))
+	if fovCircle and toggles.ShowFOVCircle and hasDrawing then fovCircle.Position = center end
+
+	if toggles.HoldAimAssist and not uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 255, 255))
+		return
+	end
+
+	local tool = equippedTool()
+	local meta = tool and inspectTool(tool) or nil
+	if toggles.RequireMagAmmo and tool and meta and meta.hasMag then
+		local curM = currentMagValue(tool, meta)
+		if curM and curM <= 0 then
+			syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 255, 255))
+			return
+		end
+	end
+	if toggles.PauseOnReload and isReloading(tool) then
+		syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 255, 255))
+		return
+	end
+	if toggles.PauseOnUtility and (not tool or (meta and meta.isUtil)) then
+		syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 255, 255))
+		return
+	end
+
+	table.clear(cands)
+	local poolIdx = 0
+	for _, e in ipairs(validTargets) do
+		local hp = e.hum and e.hum.Health or 0
+		if hp <= 0 or hp ~= hp or hp > (tonumber(cfg.maxAimHp) or 5e5) or not e.model.Parent then continue end
+		if toggles.IgnoreFriendly and (e.friendly or friendlyCache[e.model] == true) then continue end
+		local pos, anc = aimPoint(e.model, e.hum)
+		if not pos then continue end
+		local sp, vis = cam:WorldToViewportPoint(pos)
+		if vis then
+			local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+			if sd < cfg.fov then
+				poolIdx += 1
+				local slot = candPool[poolIdx] or {}
+				candPool[poolIdx] = slot
+				slot.model, slot.pos, slot.anc, slot.sd = e.model, pos, anc or e.model:FindFirstChild("HumanoidRootPart"), sd
+				cands[#cands + 1] = slot
+			end
+		end
+	end
+	table.sort(cands, function(a, b) return a.sd < b.sd end)
+
+	local best
+	if #cands > 0 then
+		table.clear(rayIgn)
+		if lplr.Character then rayIgn[#rayIgn + 1] = lplr.Character end
+		rayIgn[#rayIgn + 1] = cam
+		for _, e in ipairs(validTargets) do if e.model then rayIgn[#rayIgn + 1] = e.model end end
+		rayParams.FilterDescendantsInstances = rayIgn
+		local origin = cam.CFrame.Position
+		for i = 1, math.min(#cands, cfg.maxRayCandidates or 4) do
+			local c, blocked = cands[i], false
+			for _, p in ipairs(cam:GetPartsObscuringTarget({ c.pos }, rayIgn)) do
+				if isObs(p) then blocked = true; break end
+			end
+			if not blocked then
+				local h = ws:Raycast(origin, c.pos - origin, rayParams)
+				if h and h.Instance and not h.Instance:IsDescendantOf(c.model) and isObs(h.Instance) then blocked = true end
+			end
+			if not blocked then best = c; break end
+		end
+	end
+
+	if best then
+		syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 0, 0))
+		local pred = best.pos + (best.anc and best.anc.AssemblyLinearVelocity or Vector3.zero) * 0.055
+		local sp = cam:WorldToViewportPoint(pred)
+		local dx, dy = sp.X - center.X, sp.Y - center.Y
+		local d2 = math.sqrt(dx * dx + dy * dy)
+		if d2 > 0.5 then
+			local str = cfg.aimStrength * math.clamp(d2 / 60, 0.9, 1.35)
+			if not uis.TouchEnabled and mousemoverel then
+				mousemoverel(math.clamp(dx * str * 0.65, -250, 250), math.clamp(dy * str * 0.65, -250, 250))
+			else
+				cam.CFrame = cam.CFrame:Lerp(CFrame.new(cam.CFrame.Position, pred), math.clamp(str * dt * 24, 0, 0.95))
+			end
+		end
+	else
+		syncFov(toggles.ShowFOVCircle, cfg.fov, Color3.fromRGB(255, 255, 255))
+	end
+end))
+
+-- Hitboxes
+task.spawn(function()
+	local wasOn = false
+	while not unloaded do
+		if toggles.Hitboxes then
+			wasOn = true
+			for hum in pairs(hums) do
+				if unloaded then return end
+				if not hum.Parent or not hum:IsDescendantOf(ws) then hums[hum] = nil; continue end
+				local m = hum.Parent
+				if not m or not m:IsA("Model") or isPlrOrVM(m) then continue end
+				hookHumCleanup(hum)
+				local p = m:FindFirstChild(hbCfg.part)
+				if p and p:IsA("BasePart") then
+					if hum.Health > 0 then
+						if not p:GetAttribute("OrigSize") then
+							p:SetAttribute("OrigSize", p.Size); p:SetAttribute("OrigTrans", p.Transparency)
+							p:SetAttribute("OrigColor", p.BrickColor.Name); p:SetAttribute("OrigMassless", p.Massless)
+						end
+						if p.Size ~= hbCfg.size then p.Size = hbCfg.size end
+						if p.CanCollide then p.CanCollide = false end
+						if not p.Massless then p.Massless = true end
+						local targetTrans = toggles.ShowHitboxes and hbCfg.trans or 1
+						if p.Transparency ~= targetTrans then p.Transparency = targetTrans end
+						if toggles.ShowHitboxes and p.BrickColor ~= hbCfg.color then p.BrickColor = hbCfg.color end
+					else restorePart(p) end
+				end
+			end
+			task.wait(hbCfg.refreshRate)
+		else
+			if wasOn then
+				wasOn = false
+				for hum in pairs(hums) do
+					local p = hum and hum.Parent and hum.Parent:FindFirstChild(hbCfg.part)
+					if p then restorePart(p) end
+				end
+			end
+			task.wait(0.35)
+		end
+	end
+end)
+
+-- Unload
+unloadScript = function()
+	if unloaded then return end
+	unloaded = true
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	for hum in pairs(hums) do
+		clearModelVisuals(hum and hum.Parent, hum)
+	end
+	for bb in pairs(bbs) do if bb and bb.Parent then bb:Destroy() end end
+	table.clear(bbs)
+	if hasDrawing and fovCircle then pcall(function() fovCircle.Visible = false; fovCircle:Remove() end) end
+	if gui and gui.Parent then gui:Destroy() end
+end
